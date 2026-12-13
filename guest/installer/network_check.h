@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #import <Foundation/Foundation.h>
+#include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <stdio.h>
 
 // A fixed destination. Even a server redirect must not trigger a second request.
 @interface IDroidNetworkCheck : NSObject <NSURLSessionTaskDelegate>
@@ -28,6 +30,21 @@ static BOOL guestInterfaceUp(void) {
   }
   freeifaddrs(list);
   return up;
+}
+
+// #210: keep the resolver's answer and error in the guest's private log so a
+// field run can distinguish libc DNS from Network.framework's reachability.
+static BOOL resolveIPv4(const char *host, FILE *log) {
+  struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *answer = NULL;
+  int err = getaddrinfo(host, NULL, &hints, &answer);
+  BOOL found = !err && answer && answer->ai_addr && answer->ai_family == AF_INET &&
+               ((struct sockaddr_in *)answer->ai_addr)->sin_addr.s_addr;
+  char ip[INET_ADDRSTRLEN] = "-";
+  if (found) inet_ntop(AF_INET, &((struct sockaddr_in *)answer->ai_addr)->sin_addr, ip, sizeof ip);
+  if (log) fprintf(log, "getaddrinfo(%s): %s%s%s\n", host, found ? ip : "FAILED",
+                   err ? " " : "", err ? gai_strerror(err) : "");
+  if (answer) freeaddrinfo(answer);
+  return found;
 }
 
 static char httpsResult(NSURLResponse *response, NSError *error) {
@@ -63,11 +80,12 @@ static void checkNetwork(void) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     @autoreleasepool {
       write(fd, guestInterfaceUp() ? "+" : "-", 1);
-      struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *answer = NULL;
-      int err = getaddrinfo("example.com.", NULL, &hints, &answer);
-      BOOL found = !err && answer && answer->ai_addr && answer->ai_family == AF_INET &&
-                   ((struct sockaddr_in *)answer->ai_addr)->sin_addr.s_addr;
-      if (answer) freeaddrinfo(answer);
+      FILE *log = fopen("/private/var/tmp/idroid-network-check.log", "w");
+      BOOL example = resolveIPv4("example.com.", log);
+      BOOL baidu = resolveIPv4("www.baidu.com", log);
+      BOOL apple = resolveIPv4("apple.com", log);
+      BOOL found = example && baidu && apple;
+      if (log) fclose(log);
       if (NSProcessInfo.processInfo.systemUptime - start >= 10) { finish('T'); return; }
       if (!found) { finish('-'); return; }
       write(fd, "+", 1);
